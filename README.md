@@ -233,7 +233,7 @@ If you find this work useful, please cite:
 
 ## References
 
-The backbone architectures used in this work are based on the following papers. Please cite them if you use the respective models.
+The backbone architectures in this code are based on the following papers (the paper evaluates SUNet [4] as the expert and the 3D U-Net [3] as a baseline). Please cite them if you use the respective models.
 
 **[5]** Biomedical Image Analysis Group, Imperial College London. "IXI Dataset." *Information eXtraction from Images* (EPSRC GR/S21533/02). https://brain-development.org/ixi-dataset/
 ```bibtex
