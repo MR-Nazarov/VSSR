@@ -42,8 +42,16 @@ eliminating the covariate shift that degrades independently trained cascades.
 
 - **View-specialized experts:** Three 2D networks, each trained on slices from a dedicated anatomical plane, target different spatial frequency artifacts introduced by k-space undersampling.
 - **Sequential refinement with cross-plane consistency:** Each expert takes the output of the previous stage as input and is supervised against the fully-sampled ground truth, enforcing consistency across planes throughout training.
-- **Multi-component loss:** A weighted combination of L1, SSIM, and perceptual (VGG) losses that jointly optimizes pixel fidelity, structural similarity, and perceptual quality.
-- **Architecture-agnostic:** The pipeline supports CNN backbones (RDUNet [[1]](#references), DnCNN [[2]](#references), 3D U-Net [[3]](#references)) and Swin Transformer (SUNet [[4]](#references)) interchangeably.
+- **Backbone-agnostic design:** Any 2D slice-to-slice restoration network can serve as an expert.
+
+### What the paper reports vs. what the code supports
+
+| | Paper (EMBC 2026) | Also in this code, not evaluated in the paper |
+|---|---|---|
+| Expert backbone | Swin-UNet (SUNet [[4]](#references)), ~30M parameters per expert (Sec. 2.2, 2.4) | RDUNet [[1]](#references), DnCNN [[2]](#references), 3D U-Net [[3]](#references) (`conf/model/`). The 3D U-Net appears in the paper only as a baseline (Table 1). |
+| Training loss | ℓ1 per expert (Sec. 2.3, Eq. 2), `conf/loss/l1.yaml` | Weighted L1 + SSIM + VGG perceptual loss (`conf/loss/monai_combined.yaml`, `losses.CombinedLoss`) |
+| Processing order | S→A→C, sagittal → axial → coronal (proposed); ASC and CAS compared in the ablation (Sec. 3.5, Table 4) | ACS and SCA configs (`conf/experiments/ACS_8x`, `SCA_8x`) |
+| Acceleration | 4× and 8× retrospective on IXI; 4× prospective on Sheba data (Sec. 3.1) | — |
 
 ---
 
@@ -98,7 +106,7 @@ pip install -r requirements.txt
 
 ## Data Preparation
 
-The pipeline is evaluated on the **IXI dataset** [[5]](#references) (8× undersampling) and a prospectively accelerated dataset acquired at **Sheba Medical Center**.
+The pipeline is evaluated on the **IXI dataset** [[5]](#references) (retrospective 4× and 8× acceleration) and a prospectively 4×-accelerated dataset acquired at **Sheba Medical Center** (paper Sec. 3.1).
 
 Data splits are specified via JSON files. Expected structure:
 
@@ -112,10 +120,10 @@ data/
 
 Each JSON entry contains paths to the undersampled input and fully-sampled ground truth NIfTI volumes (`.nii.gz`).
 
-To generate intermediate data files needed for sequential training stages 2 and 3:
+Stages 2 and 3 train on the previous stage's output. To build their data index, run the trained expert over the training set, then use `data_utils/generate_intermediate_data.py`. It has no command-line arguments: set `MODE = 'create_next_expert_json'` and the paths in its `main()`, then run:
 
 ```bash
-python generate_intermediate_data.py --experiment ASC_8x --stage 1
+python -m data_utils.generate_intermediate_data
 ```
 
 ---
@@ -139,27 +147,29 @@ models/
 
 ## Training
 
-All experiments are configured with [Hydra](https://hydra.cc/). To train the full VSSR pipeline (ASC ordering: Axial → Sagittal → Coronal):
+All experiments are configured with [Hydra](https://hydra.cc/); experiment files live in `conf/experiments/` and are selected with `+experiments=<path>`. To train the VSSR cascade in the paper's proposed order (S→A→C: Sagittal → Axial → Coronal, paper Sec. 2.3 and Table 4) at 8×:
 
-**Stage 1 – Axial expert:**
+**Stage 1 – Sagittal expert** (the single-view sagittal config; `SAC_8x/` has no stage-1 file):
 ```bash
-python main.py experiment=ASC_8x/1_axial
+python main.py +experiments=2d_SUNet_sagittal_8x
 ```
 
-**Stage 2 – Sagittal expert (takes Stage 1 output as input):**
+**Stage 2 – Axial expert (takes Stage 1 output as input):**
 ```bash
-python main.py experiment=ASC_8x/2_sagittal_from_axial
+python main.py +experiments=SAC_8x/2_axial_from_sagittal
 ```
 
 **Stage 3 – Coronal expert (takes Stage 2 output as input):**
 ```bash
-python main.py experiment=ASC_8x/3_coronal_from_sagittal
+python main.py +experiments=SAC_8x/3_coronal_from_axial
 ```
+
+`conf/experiments/SAC_4x/` holds stages 2 and 3 for 4×; there is no 4× stage-1 config. The alternative orders from the ablation (`ASC_8x/`, `CAS_8x/`) and two further orders (`ACS_8x/`, `SCA_8x/`) have stage-2 and stage-3 configs only.
 
 Override any parameter directly from the command line:
 
 ```bash
-python main.py experiment=ASC_8x/1_axial model=sunet training.batch_size=8
+python main.py +experiments=SAC_8x/2_axial_from_sagittal dataloader_train.batch_size=8
 ```
 
 Experiment tracking is handled via [Weights & Biases](https://wandb.ai/). Set `wandb.project` in `conf/config.yaml` or pass it as a CLI override.
@@ -168,16 +178,10 @@ Experiment tracking is handled via [Weights & Biases](https://wandb.ai/). Set `w
 
 ## Inference
 
-To run inference with a trained cascade on a test set:
+To evaluate a trained expert instead of training it, set `Train=false`:
 
 ```bash
-python main.py experiment=ASC_8x/3_coronal_from_sagittal mode=test
-```
-
-For sliding-window inference on large volumes (configurable overlap and ROI size):
-
-```bash
-python main.py experiment=ASC_8x/3_coronal_from_sagittal mode=test inference.sliding_window=true
+python main.py +experiments=SAC_8x/3_coronal_from_axial Train=false
 ```
 
 Outputs are saved as `.nii.gz` files with the original affine and header metadata preserved.
@@ -190,7 +194,7 @@ Outputs are saved as `.nii.gz` files with the original affine and header metadat
 VSSR/
 ├── conf/                    # Hydra configuration files
 │   ├── config.yaml
-│   ├── model/               # Architecture configs (sunet, dncnn, rdunet, unet3D)
+│   ├── model/               # Architecture configs (SUNet, dncnn, dncnn3d, rdunet, unet3D)
 │   ├── loss/                # Loss function configs
 │   └── experiments/         # Per-experiment overrides (added after supervisor approval)
 ├── src/
